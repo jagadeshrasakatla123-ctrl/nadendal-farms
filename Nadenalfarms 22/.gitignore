@@ -1,0 +1,15 @@
+node_modules
+.next
+out
+next-env.d.ts
+*.log
+# secrets and local data – never upload these to GitHub
+.env
+.env*.local
+prisma/*.db
+prisma/*.db-journal
+uploads/
+
+# backups and archives (one old archive contains .env secrets)
+_backup/
+*.tar.gz

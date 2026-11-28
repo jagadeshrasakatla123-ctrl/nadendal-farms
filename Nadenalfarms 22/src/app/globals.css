@@ -1,0 +1,66 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/* NADENDLA FARMS – global styles. Colours and fonts come from tailwind.config.ts. */
+
+/* Height of the sticky shop header (see Header.tsx). Sticky filter bars sit right under it. */
+/* Phones: 64 px top row + 60 px search row. Computers: 76 px main row + 48 px category row + 1 px border. */
+:root { --hdr: 125px; }
+@media (min-width: 768px) { :root { --hdr: 125px; } }
+
+html { scroll-behavior: smooth; scroll-padding-top: calc(var(--hdr) + 12px); -webkit-tap-highlight-color: transparent; }
+body { @apply bg-page font-sans text-ink antialiased; }
+
+/* People who turn on "reduce motion" on their phone or computer get no animations. */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation-duration: 1ms !important; animation-iteration-count: 1 !important; transition-duration: 1ms !important; scroll-behavior: auto !important; }
+}
+
+/* Clear keyboard focus ring everywhere (accessibility) */
+:focus-visible { outline: 2.5px solid #476E19; outline-offset: 2px; }
+
+@layer components {
+  /* Page width */
+  .container-x { @apply mx-auto w-full max-w-7xl px-4 sm:px-6 lg:px-8; }
+
+  /* Buttons – all at least 44 px tall so they are easy to tap */
+  .btn-primary   { @apply inline-flex min-h-[44px] items-center justify-center gap-2 rounded-xl bg-brand px-5 text-sm font-bold text-white transition hover:bg-brand-dark active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-60; }
+  .btn-secondary { @apply inline-flex min-h-[44px] items-center justify-center gap-2 rounded-xl bg-turmeric px-5 text-sm font-extrabold text-ink transition hover:brightness-95 active:scale-[0.98] disabled:opacity-60; }
+  .btn-outline   { @apply inline-flex min-h-[44px] items-center justify-center gap-2 rounded-xl border-[1.5px] border-brand bg-white px-5 text-sm font-bold text-brand transition hover:bg-brand-50 active:scale-[0.98] disabled:opacity-60; }
+  .btn-danger    { @apply inline-flex min-h-[44px] items-center justify-center gap-2 rounded-xl border-[1.5px] border-danger bg-white px-5 text-sm font-bold text-danger transition hover:bg-danger-50 active:scale-[0.98] disabled:opacity-60; }
+  .btn-ghost     { @apply inline-flex min-h-[44px] items-center justify-center gap-2 rounded-xl px-3 text-sm font-semibold text-ink transition hover:bg-brand-50; }
+
+  /* Surfaces */
+  .card { @apply rounded-2xl border border-line bg-white; }
+
+  /* Small rounded labels */
+  .chip { @apply inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11.5px] font-bold; }
+
+  /* Headings */
+  .h-page    { @apply text-2xl font-extrabold tracking-tight md:text-3xl; }
+  .h-section { @apply text-lg font-extrabold tracking-tight md:text-[22px]; }
+
+  /* Loading placeholder with a soft moving shine */
+  .skeleton { @apply animate-shimmer rounded-lg bg-line/60; background-image: linear-gradient(90deg, rgba(255,255,255,0) 0, rgba(255,255,255,0.55) 50%, rgba(255,255,255,0) 100%); background-size: 400px 100%; background-repeat: no-repeat; }
+
+  /* Long-form text (policies, about) */
+  .prose-nf { @apply space-y-3 text-[15px] leading-relaxed text-ink; }
+  .prose-nf h2 { @apply pt-3 text-lg font-extrabold tracking-tight; }
+  .prose-nf ul { @apply list-disc space-y-1.5 pl-5; }
+  .prose-nf a { @apply font-semibold text-brand underline underline-offset-2; }
+
+  /* Numbers that line up (prices, quantities) */
+  .tnum { font-variant-numeric: tabular-nums; }
+}
+
+.no-scrollbar::-webkit-scrollbar { display: none; }
+.no-scrollbar { -ms-overflow-style: none; scrollbar-width: none; }
+
+/* PRINTING – only the receipt (.print-area) is printed; buttons marked .no-print are hidden. */
+@media print {
+  body * { visibility: hidden; }
+  .print-area, .print-area * { visibility: visible; }
+  .print-area { position: absolute; left: 0; top: 0; width: 100%; box-shadow: none !important; border: 0 !important; }
+  .no-print { display: none !important; }
+}

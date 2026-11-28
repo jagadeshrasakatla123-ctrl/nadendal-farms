@@ -1,0 +1,822 @@
+// NADENDLA FARMS – DATABASE DESIGN
+// ------------------------------------------------------------------
+// This file describes every table in the database.
+// Development uses SQLite (one file: prisma/dev.db) because it needs no setup.
+// For the live site switch `provider` to "postgresql" and DATABASE_URL in .env,
+// then create the first migration (see docs/BACKEND.md → "Database migrations").
+//
+// Development:  npm run db:push     (applies this file to the dev database)
+// Look at data: npm run db:studio
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+// One table for every person who logs in.
+// role = "CUSTOMER" | "FARMER" | "DELIVERY" | "ADMIN"
+model User {
+  id            String   @id @default(cuid())
+  name          String
+  phone         String   @unique
+  email         String?
+  passwordHash  String
+  role          String   @default("CUSTOMER") // CUSTOMER | FARMER | DELIVERY | STAFF | ADMIN
+  // STAFF only: what this team member may do in the admin dashboard (comma list, see src/lib/staff.ts)
+  permissions   String   @default("")
+  // Farmers and delivery partners must be approved by the admin before they can work.
+  approved      Boolean  @default(true)
+  // Blocked by the admin: cannot log in or do anything (any role).
+  blocked       Boolean  @default(false)
+  walletBalance Int      @default(0) // in rupees
+  createdAt     DateTime @default(now())
+
+  // Only used when role = FARMER
+  farmName     String?
+  location     String?
+  speciality   String?
+  yearsFarming Int?
+  verified     Boolean @default(false)
+  photoUrl     String?
+
+  products        Product[]
+  ordersPlaced    Order[]             @relation("CustomerOrders")
+  ordersToFulfil  Order[]             @relation("FarmerOrders")
+  ordersToDeliver Order[]             @relation("DeliveryOrders")
+  walletTxns      WalletTransaction[]
+  payments        Payment[]
+  sessions        Session[]
+  addresses       Address[]
+  cartItems       CartItem[]
+  enquiries       Enquiry[]
+  checkoutRequests CheckoutRequest[]
+  couponUses      CouponRedemption[]
+  preorders       PreorderRecord[]
+  passwordResets  PasswordReset[]
+  notifications   Notification[]
+  adminLogs       AdminLog[]
+  /// Loyalty points the customer can use now (Phase 8). Always equals the unexpired points in LoyaltyTransaction.
+  loyaltyPoints       Int                  @default(0)
+  loyaltyTransactions LoyaltyTransaction[]
+  stockAlerts         StockAlert[] // "notify me when back in stock" requests (Phase 8)
+  /// Set when the customer's personal data was removed on request (Phase 10). The account can no longer log in.
+  deletedAt           DateTime?
+  feedback            Feedback[]
+}
+
+// A logged-in device. The browser keeps a random token in a cookie; we store only a
+// fingerprint (hash) of it. Deleting the row logs that device out.
+model Session {
+  id        String   @id @default(cuid())
+  tokenHash String   @unique
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  expiresAt DateTime
+  createdAt DateTime @default(now())
+  userAgent String?
+
+  @@index([userId])
+}
+
+// Used to slow down password guessing and form spam (see src/lib/ratelimit.ts).
+model RateEvent {
+  id        String   @id @default(cuid())
+  key       String // e.g. "login:phone:9000000001" or "enquiry:ip:1.2.3.4"
+  createdAt DateTime @default(now())
+
+  @@index([key, createdAt])
+}
+
+// Saved delivery addresses (up to 10 per person). Checkout always delivers to one of these.
+// A copy of the address is saved on every order, so editing or deleting an address never changes old orders.
+model Address {
+  id           String   @id @default(cuid())
+  userId       String
+  user         User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  label        String   @default("Home") // Home / Work / Other
+  name         String // who receives the order
+  phone        String // 10-digit mobile number for the delivery partner
+  house        String // house / flat number, building
+  street       String
+  area         String // area / locality / village
+  landmark     String   @default("")
+  city         String
+  state        String
+  pin          String // 6-digit Indian PIN code
+  instructions String   @default("") // e.g. leave with the security guard
+  isDefault    Boolean  @default(false)
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @default(now()) @updatedAt
+
+  @@index([userId])
+}
+
+// THE CART of a logged-in person (one row per product), so it follows them to another phone or computer.
+// Pack sizes are separate products, so the same product and size can only appear once (the @@id below).
+// Guests keep their cart in the browser; it is merged into this table when they log in.
+model CartItem {
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  productId String
+  product   Product  @relation(fields: [productId], references: [id], onDelete: Cascade)
+  qty       Int
+  updatedAt DateTime @default(now()) @updatedAt
+
+  @@id([userId, productId])
+}
+
+// ---------------------------------------------------------------------------
+// PRODUCT CATALOGUE (Phase 2)
+// ---------------------------------------------------------------------------
+
+// Shop categories. The id is a short readable name used in links, e.g. /category/vegetables.
+// status: ACTIVE (on sale) | COMING_SOON (shown with a badge, nothing can be bought) | HIDDEN (not shown)
+// The admin system switches a category on by changing its status – no code change needed.
+model Category {
+  id          String   @id
+  name        String
+  description String   @default("")
+  emoji       String   @default("🌱") // shown when the category has no photo
+  imageUrl    String?
+  status      String   @default("ACTIVE")
+  perishable  Boolean  @default(false) // fresh produce: shows "Harvested N days ago"
+  sortOrder   Int      @default(0)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  subcategories Subcategory[]
+  products      Product[]
+
+  @@index([status, sortOrder])
+}
+
+// Optional second level inside a category (e.g. Grains → Millets). Created by the admin.
+model Subcategory {
+  id         String   @id @default(cuid())
+  categoryId String
+  category   Category @relation(fields: [categoryId], references: [id], onDelete: Cascade)
+  name       String
+  slug       String
+  sortOrder  Int      @default(0)
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  products Product[]
+
+  @@unique([categoryId, slug])
+}
+
+model Product {
+  id          String    @id @default(cuid())
+  slug        String    @unique // readable link: /product/fresh-tomatoes-500-g
+  sku         String?   @unique // the seller's stock code (optional)
+  name        String
+  description String    @default("")
+  category    String // → Category.id
+  categoryRef Category  @relation(fields: [category], references: [id])
+  subcategoryId String?
+  subcategory Subcategory? @relation(fields: [subcategoryId], references: [id], onDelete: SetNull)
+  price       Int // selling price in rupees
+  mrp         Int // original price in rupees (same as price when there is no discount)
+  unit        String // how it is sold, as shown to customers, e.g. "500 g", "1 dozen"
+  unitType    String    @default("") // g | kg | ml | litre | piece | dozen | bunch (for filters)
+  weightGrams Int? // net weight in grams when it is sold by weight (for filters)
+  stock       Int       @default(0)
+  lowStockAt        Int? // Phase 8: alert the farmer / owner at or below this (empty = the shop default, 10)
+  lowStockAlertedAt DateTime? // set when the low-stock alert went out; cleared when stock is back above the level
+  stockAlerts       StockAlert[]
+  // AVAILABLE | COMING_SOON (listed, not yet buyable) | UNAVAILABLE (temporarily unavailable)
+  // "In stock / Low stock / Out of stock" are worked out from `stock` (see stockStatus in src/lib/rules.ts).
+  availability String   @default("AVAILABLE")
+  specs       String    @default("[]") // JSON list of { "label": "...", "value": "..." } entered by the seller
+  imageUrl    String? // main photo (farmer upload or stock photo); more photos in ProductImage
+  emoji       String    @default("🌱") // shown only if the photo fails to load
+  organic     Boolean   @default(false)
+  isActive    Boolean   @default(true) // the farmer's ON / OFF switch (OFF = hidden)
+  isSample    Boolean   @default(false) // demo data from `npm run db:setup:demo` – labelled "Sample" in the shop
+  harvestedAt DateTime  @default(now())
+  deletedAt   DateTime? // deleted by the admin (kept so old orders still point to it)
+
+  // PRE-ORDERS (prepared in Phase 3; booking and payment come in Phase 6).
+  // Pre-order quantity is separate from `stock`: it is a limit on bookings for a future harvest.
+  preorderEnabled       Boolean   @default(false)
+  preorderAvailableFrom DateTime? // expected harvest / delivery date entered by the seller or admin
+  preorderLimit         Int? // how many units can be booked (empty = not set)
+  preorderNote          String    @default("") // e.g. Mango harvest starts in April
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+
+  // PACK SIZES: a product can be another size of a "main" product (e.g. 1 kg of the 500 g tomatoes).
+  // Each size has its own price and stock; the product page shows them as "unit selection".
+  parentId  String?
+  parent    Product?  @relation("PackSizes", fields: [parentId], references: [id], onDelete: SetNull)
+  packSizes Product[] @relation("PackSizes")
+
+  farmerId String
+  farmer   User   @relation(fields: [farmerId], references: [id])
+
+  images     ProductImage[]
+  tags       ProductTag[]
+  batches    ProductBatch[]
+  movements  InventoryMovement[]
+  orderItems OrderItem[]
+  cartItems  CartItem[]
+  preorders  PreorderRecord[]
+
+  @@index([farmerId])
+  @@index([category])
+  @@index([subcategoryId])
+  @@index([parentId])
+}
+
+// Extra photos (the main photo stays in Product.imageUrl). Shown in the product gallery in sortOrder.
+model ProductImage {
+  id        String   @id @default(cuid())
+  productId String
+  product   Product  @relation(fields: [productId], references: [id], onDelete: Cascade)
+  url       String
+  alt       String   @default("")
+  sortOrder Int      @default(0)
+  createdAt DateTime @default(now())
+
+  @@index([productId])
+}
+
+// Search and home-page tags, e.g. "featured", "farmDirect", "seasonal", or any keyword.
+model ProductTag {
+  productId String
+  product   Product @relation(fields: [productId], references: [id], onDelete: Cascade)
+  tag       String // lower-case, no spaces at the ends
+
+  @@id([productId, tag])
+  @@index([tag])
+}
+
+// STOCK HISTORY – one row for every change to a product's stock, with the reason.
+// reason: INITIAL | ORDER | CANCEL | RESTOCK | ADJUST
+model InventoryMovement {
+  id         String   @id @default(cuid())
+  productId  String
+  product    Product  @relation(fields: [productId], references: [id], onDelete: Cascade)
+  change     Int // + added, - removed
+  stockAfter Int
+  reason     String
+  note       String?
+  orderId    String?
+  actorId    String? // who made the change (empty = the system)
+  actorRole  String?
+  createdAt  DateTime @default(now())
+
+  @@index([productId, createdAt])
+}
+
+// HARVEST BATCHES for QR traceability. Each batch has its own QR code that opens /trace/<qrCode>.
+// Only the farmer or admin records these – nothing is generated automatically.
+model ProductBatch {
+  id           String   @id @default(cuid())
+  qrCode       String   @unique // the code printed on the pack (and inside its QR), e.g. NF-7K2M9Q
+  productId    String
+  product      Product  @relation(fields: [productId], references: [id], onDelete: Cascade)
+  harvestDate  DateTime // the day of harvest (stored at midnight UTC)
+  harvestTime  String? // "06:30" (24-hour, local time) – empty when not recorded
+  farmLocation String // village / district where it was harvested
+  originDetails String  @default("") // field, plot or any other origin note from the farmer
+  quantity     Int? // how many units this batch made (optional)
+  createdById  String?
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  @@index([productId, harvestDate])
+}
+
+// One checkout can create several orders (one per farmer), all sharing a groupId.
+// The groupId (e.g. NF2KX9A1B3C4) is the order number the customer sees.
+// status (full list and who may change it: src/lib/rules.ts -> ORDER_STATUSES, TRANSITIONS):
+//   PLACED (pending confirmation) -> CONFIRMED -> HARVESTING (processing) -> PACKED -> READY_FOR_DISPATCH
+//   -> ASSIGNED (to a delivery partner) -> OUT_FOR_DELIVERY -> DELIVERED
+//   or CANCELLED -> (REFUND_PROCESSING -> REFUNDED, for refunds that are not instant wallet refunds)
+// paymentMethod: ONLINE | WALLET | COD
+// paymentStatus: PENDING | PROCESSING | PAID | FAILED | REFUNDED | PARTIALLY_REFUNDED
+model Order {
+  id             String    @id @default(cuid())
+  groupId        String
+  status         String    @default("PLACED")
+  paymentMethod  String
+  paymentStatus  String    @default("PENDING")
+  subtotal       Int // items total at the prices on the day
+  discount       Int       @default(0) // all discounts on this order: coupon + reward points (pointsDiscount)
+  pointsUsed     Int       @default(0) // loyalty points spent on this order (Phase 8)
+  pointsDiscount Int       @default(0) // ₹ off from those points (part of `discount`)
+  pointsReturned Boolean   @default(false) // points given back after a cancel (once)
+  pointsEarned   Int       @default(0) // points earned when delivered (once)
+  pointsTakenBack Int      @default(0) // earned points taken back by refunds after delivery
+  couponCode     String?
+  deliveryFee    Int       @default(0) // delivery charge (incl. any slot charge), on the first order of a checkout
+  otherCharges   Int       @default(0) // other configured charges (EXTRA_CHARGES in rules.ts)
+  taxTotal       Int       @default(0) // taxes added on top (only when TAX_RULES are configured)
+  chargesJson    String    @default("[]") // the bill lines exactly as shown to the customer
+  total          Int // subtotal - discount + deliveryFee + otherCharges + taxTotal
+  amountPaid     Int       @default(0) // what the customer has paid so far
+  amountRefunded Int       @default(0)
+  balanceDue     Int       @default(0) // cash to collect at the door (COD)
+
+  // Delivery address – a COPY made at order time (the saved address may change later).
+  customerName String @default("")
+  address      String // one line, for lists
+  addressJson  String @default("{}") // every address field
+  pin          String @default("")
+  phone        String
+  instructions String @default("")
+
+  // Delivery choice
+  deliveryType     String        @default("STANDARD") // STANDARD | SCHEDULED
+  slotId           String?
+  slot             DeliverySlot? @relation(fields: [slotId], references: [id], onDelete: SetNull)
+  slotDate         String? // "2026-11-28" (India time)
+  slotLabel        String? // copy of the slot name and times
+  deliveryEstimate String? // only when the admin has entered one for this PIN code
+
+  cancelReason String?
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+  deliveredAt  DateTime?
+  cancelledAt  DateTime?
+
+  customerId    String
+  customer      User    @relation("CustomerOrders", fields: [customerId], references: [id])
+  farmerId      String
+  farmer        User    @relation("FarmerOrders", fields: [farmerId], references: [id])
+  deliveryBoyId String?
+  deliveryBoy   User?   @relation("DeliveryOrders", fields: [deliveryBoyId], references: [id])
+
+  items  OrderItem[]
+  events OrderEvent[]
+  enquiries Enquiry[] // support requests about this order (Phase 10)
+  feedback  Feedback? // the customer's rating after delivery (Phase 10)
+
+  @@index([customerId])
+  @@index([farmerId])
+  @@index([status])
+  @@index([groupId])
+  @@index([slotId, slotDate])
+}
+
+model OrderItem {
+  id        String  @id @default(cuid())
+  orderId   String
+  order     Order   @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  productId String
+  product   Product @relation(fields: [productId], references: [id])
+  name      String // copied at order time so old orders never change
+  unit      String  @default("")
+  price     Int
+  qty       Int
+
+  @@index([orderId])
+  @@index([productId])
+}
+
+// ORDER STATUS HISTORY – one row every time an order changes step, with the time and who did it.
+model OrderEvent {
+  id        String   @id @default(cuid())
+  orderId   String
+  order     Order    @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  status    String // the step the order moved to
+  note      String?
+  actorId   String? // who did it (customer, farmer, delivery partner, admin, or empty for the system)
+  actorRole String?
+  createdAt DateTime @default(now())
+
+  @@index([orderId])
+}
+
+// WALLET RECORDS – every rupee that goes in or out of a wallet is written here.
+// type: TOPUP | PAYMENT | REFUND   (wallet rules: WALLET_RULES in src/lib/rules.ts)
+model WalletTransaction {
+  id           String   @id @default(cuid())
+  userId       String
+  user         User     @relation(fields: [userId], references: [id])
+  amount       Int // + money in, - money out
+  type         String
+  note         String
+  reference    String? // order number (groupId) or payment it belongs to
+  balanceAfter Int?
+  createdAt    DateTime @default(now())
+
+  @@index([userId])
+}
+
+// PAYMENT RECORDS – one row per online payment attempt (provider RAZORPAY, or TEST for the opt-in test window).
+// Cash and wallet payments are recorded on the order (paymentStatus, amountPaid) and in WalletTransaction.
+// purpose: CHECKOUT | TOPUP
+// status:  CREATED → PAID (order placed / wallet topped up)
+//                  → REFUNDED_TO_WALLET (paid, but the order could not be placed)
+//                  → FAILED | EXPIRED
+// payload keeps the cart / checkout details as JSON until payment succeeds.
+model Payment {
+  id               String   @id @default(cuid())
+  userId           String
+  user             User     @relation(fields: [userId], references: [id])
+  purpose          String
+  provider         String   @default("RAZORPAY") // RAZORPAY | TEST
+  amount           Int
+  status           String   @default("CREATED")
+  payload          String   @default("{}")
+  gatewayOrderId   String   @unique
+  gatewayPaymentId String?
+  groupId          String? // orders created from this payment
+  failureReason    String?
+  method           String? // upi | card | netbanking | wallet | emi … as reported by Razorpay
+  amountRefunded   Int      @default(0) // refunded back to the customer's UPI / card / bank (not wallet refunds)
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @default(now()) @updatedAt
+
+  refunds Refund[]
+
+  @@index([status, createdAt])
+  @@index([groupId])
+}
+
+// ---------------------------------------------------------------------------
+// PHASE 4 – payments, password reset, notifications
+// ---------------------------------------------------------------------------
+
+// REFUNDS back to the original payment method (UPI / card / bank) through Razorpay.
+// status: PENDING (asked Razorpay) → PROCESSED (Razorpay confirmed) | FAILED
+// Wallet refunds are not here – they are WalletTransaction rows of type REFUND.
+model Refund {
+  id              String    @id @default(cuid())
+  paymentId       String
+  payment         Payment   @relation(fields: [paymentId], references: [id])
+  orderId         String? // the order this refund is for (one checkout payment can cover several farm orders)
+  amount          Int
+  status          String    @default("PENDING")
+  gatewayRefundId String?   @unique
+  reason          String    @default("")
+  failureReason   String?
+  requestedBy     String? // user id of the admin, or null for the system
+  processedAt     DateTime?
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+
+  @@index([paymentId])
+  @@index([orderId])
+  @@index([status, createdAt])
+}
+
+// Every webhook event Razorpay sends, once. The event id (x-razorpay-event-id header) is unique,
+// so a repeated delivery of the same event is recognised and not processed twice.
+model WebhookEvent {
+  id         String   @id // Razorpay event id
+  provider   String   @default("RAZORPAY")
+  event      String // e.g. payment.captured
+  result     String   @default("") // what we did with it
+  receivedAt DateTime @default(now())
+}
+
+// PASSWORD RESET – a one-time link that expires. Only a fingerprint of the token is stored.
+// via: EMAIL | SMS | ADMIN (link made by the admin and passed on to the person)
+model PasswordReset {
+  id        String    @id @default(cuid())
+  userId    String
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  tokenHash String    @unique
+  via       String
+  expiresAt DateTime
+  usedAt    DateTime?
+  createdAt DateTime  @default(now())
+
+  @@index([userId, createdAt])
+}
+
+// NOTIFICATIONS – shown on the website (/notifications) and, when a provider is set up, sent by email / SMS.
+// kind: ORDER_PLACED | PAYMENT_CONFIRMED | ORDER_STATUS | DELIVERED | CANCELLED | REFUND | PASSWORD_RESET
+model Notification {
+  id        String    @id @default(cuid())
+  userId    String
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  kind      String
+  title     String
+  body      String
+  link      String? // e.g. /orders/<id>
+  readAt    DateTime?
+  createdAt DateTime  @default(now())
+
+  deliveries NotificationDelivery[]
+
+  @@index([userId, createdAt])
+}
+
+// One row per email / SMS attempt for a notification. Nothing is ever marked SENT unless the provider accepted it.
+// status: PENDING | SENT | FAILED | NOT_CONFIGURED (no provider keys) | NO_ADDRESS (no email / phone for this person)
+model NotificationDelivery {
+  id             String       @id @default(cuid())
+  notificationId String
+  notification   Notification @relation(fields: [notificationId], references: [id], onDelete: Cascade)
+  channel        String // EMAIL | SMS
+  to             String       @default("")
+  provider       String       @default("")
+  status         String       @default("PENDING")
+  providerRef    String? // message id returned by the provider
+  error          String?
+  attempts       Int          @default(0)
+  createdAt      DateTime     @default(now())
+  updatedAt      DateTime     @updatedAt
+
+  @@index([status, createdAt])
+  @@index([notificationId])
+}
+
+// ---------------------------------------------------------------------------
+// CHECKOUT (Phase 3)
+// ---------------------------------------------------------------------------
+
+// DELIVERY AREAS – the PIN codes Nadendla Farms delivers to, entered by the admin.
+// While this table is EMPTY the shop does not promise delivery anywhere: orders are taken as
+// "Pending confirmation" and the team confirms them. Once ANY active area exists, other PIN codes are refused.
+model ServiceArea {
+  pin               String   @id // 6-digit PIN code
+  area              String   @default("") // shown to customers, e.g. the town name
+  city              String   @default("")
+  state             String   @default("")
+  active            Boolean  @default(true)
+  deliveryFee       Int? // overrides the standard delivery fee for this PIN (empty = standard)
+  freeDeliveryAbove Int? // overrides the free-delivery amount (empty = standard)
+  minOrderValue     Int? // smallest order accepted here (empty = no minimum)
+  codAvailable      Boolean  @default(true)
+  estimate          String   @default("") // e.g. Next day – ONLY from real delivery experience; empty = not shown
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+}
+
+// DELIVERY SLOTS for "Scheduled delivery", created by the admin. None exist until the admin adds them;
+// until then only Standard delivery is offered.
+model DeliverySlot {
+  id            String   @id @default(cuid())
+  label         String // e.g. Morning
+  startTime     String // "07:00" (24-hour, India time)
+  endTime       String // "10:00"
+  daysOfWeek    String   @default("0,1,2,3,4,5,6") // 0 = Sunday … 6 = Saturday
+  cutoffMinutes Int      @default(180) // bookings close this many minutes before the slot starts
+  capacity      Int? // most checkouts per day in this slot (empty = no limit)
+  fee           Int      @default(0) // extra charge for choosing this slot
+  active        Boolean  @default(true)
+  sortOrder     Int      @default(0)
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  orders Order[]
+}
+
+// COUPONS – created by the admin only. The checkout accepts a code only if a row here says it is valid.
+// discountType: PERCENT (value = 1–100) | FLAT (value = rupees)
+model Coupon {
+  id               String    @id @default(cuid())
+  code             String    @unique // stored in CAPITALS
+  description      String    @default("")
+  discountType     String // PERCENT | FLAT | FREE_DELIVERY
+  value            Int // % or ₹ (0 for FREE_DELIVERY)
+  maxDiscount      Int? // cap for PERCENT coupons
+  minOrderValue    Int       @default(0) // items total needed
+  startsAt         DateTime?
+  expiresAt        DateTime?
+  usageLimit       Int? // total uses allowed (empty = no limit)
+  perCustomerLimit Int?      @default(1) // uses per customer (empty = no limit)
+  usedCount        Int       @default(0)
+  active           Boolean   @default(true)
+  // Phase 8 promotions
+  firstOrderOnly   Boolean   @default(false) // only for a customer's first order
+  categoryId       String? // discount only on items of this category (empty = whole cart)
+  autoApply        Boolean   @default(false) // an automatic offer: applied without a code when it is the best one
+  createdAt        DateTime  @default(now())
+  updatedAt        DateTime  @updatedAt
+
+  redemptions CouponRedemption[]
+}
+
+// One row per checkout that used a coupon. releasedAt is set when every order of that checkout is
+// cancelled, which gives the use back.
+model CouponRedemption {
+  id         String    @id @default(cuid())
+  couponId   String
+  coupon     Coupon    @relation(fields: [couponId], references: [id], onDelete: Cascade)
+  userId     String
+  user       User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  groupId    String    @unique
+  discount   Int
+  releasedAt DateTime?
+  createdAt  DateTime  @default(now())
+
+  @@index([couponId, userId])
+}
+
+// DUPLICATE-ORDER GUARD – the browser makes a random key for each checkout attempt.
+// If the same key arrives twice (double click, network retry), the second request gets the first
+// result instead of creating a second order or a second payment.
+// status: PLACED (orders created) | AWAITING_PAYMENT (online payment started) | FAILED
+model CheckoutRequest {
+  key            String   @id
+  userId         String
+  user           User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  status         String
+  groupId        String?
+  gatewayOrderId String?
+  error          String?
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @default(now()) @updatedAt
+
+  @@index([userId, createdAt])
+}
+
+// PRE-ORDER RECORDS – prepared in Phase 3, used from Phase 6 (booking + 20% advance payment).
+// Kept apart from normal orders and stock: a pre-order books a future harvest, not today's stock.
+// status: ADVANCE_PENDING (waiting for the online advance) | ADVANCE_PAID (booked) | CONVERTED (harvest ready: became a
+// normal order – the rest is paid on delivery) | CANCELLED (by the customer, or the harvest failed – advance back to the wallet).
+// ("DRAFT" is an old status that is no longer used.) Rules: src/lib/preorderRules.ts, engine: src/lib/preorders.ts.
+// total = items + delivery charge, fixed when booked; advanceAmount = 20% of it (rounded up); remainingAmount = the rest.
+model PreorderRecord {
+  id                  String    @id @default(cuid())
+  userId              String
+  user                User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  productId           String
+  product             Product   @relation(fields: [productId], references: [id])
+  qty                 Int
+  unitPrice           Int
+  total               Int
+  advanceAmount       Int // PREORDER_ADVANCE_PERCENT (20%), rounded up
+  remainingAmount     Int // the rest (80%)
+  expectedAvailableAt DateTime?
+  status              String    @default("DRAFT")
+  advancePaymentId    String? // the Razorpay order id when the advance was paid online
+  orderId             String? // the order it became (CONVERTED)
+  // Phase 10 – booking details, copied when booked (the saved address may change later)
+  payWith             String    @default("WALLET") // WALLET | ONLINE – how the advance was paid
+  deliveryFee         Int       @default(0) // part of `total`
+  customerName        String    @default("")
+  address             String    @default("")
+  addressJson         String    @default("{}")
+  pin                 String    @default("")
+  phone               String    @default("")
+  instructions        String    @default("")
+  refundedAmount      Int       @default(0) // advance given back to the wallet
+  cancelReason        String?
+  cancelledAt         DateTime?
+  convertedAt         DateTime?
+  createdAt           DateTime  @default(now())
+  updatedAt           DateTime  @updatedAt
+
+  @@index([userId])
+  @@index([productId, status])
+  @@index([status, createdAt])
+}
+
+// CONTACT / ENQUIRY FORM messages. status: NEW | READ | CLOSED
+// SUPPORT REQUESTS (contact form + "My support requests"). Phase 10 turned these into support tickets:
+// topic ORDER | COMPLAINT | REFUND | FARMER | DELIVERY | BULK | OTHER, status NEW | READ (in progress) |
+// WAITING (waiting for the customer) | CLOSED (resolved) – see src/lib/supportRules.ts.
+model Enquiry {
+  id        String   @id @default(cuid())
+  name      String
+  phone     String?
+  email     String?
+  topic     String
+  message   String
+  status    String   @default("NEW")
+  userId    String?
+  user      User?    @relation(fields: [userId], references: [id], onDelete: SetNull)
+  orderId   String? // the order it is about (optional)
+  order     Order?   @relation(fields: [orderId], references: [id], onDelete: SetNull)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @default(now()) @updatedAt
+  closedAt  DateTime?
+  notes     EnquiryNote[]
+
+  @@index([status, createdAt])
+  @@index([userId, createdAt])
+  @@index([orderId])
+}
+
+// One message in a support conversation – from the team (fromTeam) or from the customer.
+model EnquiryNote {
+  id         String   @id @default(cuid())
+  enquiryId  String
+  enquiry    Enquiry  @relation(fields: [enquiryId], references: [id], onDelete: Cascade)
+  authorId   String?
+  authorName String
+  fromTeam   Boolean
+  message    String
+  createdAt  DateTime @default(now())
+
+  @@index([enquiryId, createdAt])
+}
+
+// CUSTOMER FEEDBACK – one rating (1–5) per delivered order, seen only by the Nadendla Farms team (Phase 10).
+model Feedback {
+  id         String   @id @default(cuid())
+  orderId    String   @unique
+  order      Order    @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  customerId String
+  customer   User     @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  rating     Int
+  comment    String   @default("")
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @default(now()) @updatedAt
+
+  @@index([createdAt])
+  @@index([customerId])
+}
+
+// SERVER ERROR LOG (Phase 10) – written by src/instrumentation.ts and src/lib/errorLog.ts, shown in
+// Admin → System health. Messages are cleaned first: no phone numbers, emails, keys or passwords.
+model ErrorLog {
+  id        String   @id @default(cuid())
+  source    String // PAGE | API | ACTION | PAYMENT | NOTIFY | CLIENT | OTHER
+  path      String   @default("")
+  message   String
+  digest    String? // the error code Next.js shows on the error page
+  createdAt DateTime @default(now())
+
+  @@index([createdAt])
+  @@index([source, createdAt])
+}
+
+// ---------------------------------------------------------------------------
+// PHASE 6 – admin dashboard
+// ---------------------------------------------------------------------------
+
+// ADMIN ACTIVITY LOG – every important change made in the admin dashboard or the admin API:
+// who, what, on which record, and when. Kept even if the person is later removed.
+model AdminLog {
+  id        String   @id @default(cuid())
+  actorId   String?
+  actor     User?    @relation(fields: [actorId], references: [id], onDelete: SetNull)
+  actorName String   @default("")
+  action    String // e.g. order.cancel, refund.create, product.archive, staff.create
+  target    String   @default("") // e.g. order id, product id, PIN code
+  details   String   @default("") // short human-readable summary (no passwords, no card data)
+  createdAt DateTime @default(now())
+
+  @@index([createdAt])
+  @@index([actorId, createdAt])
+}
+
+// STORE SETTINGS that the owner changes from the dashboard (Settings tab). One row per setting.
+// Keys: orders.paused ("1" / "") and orders.pausedMessage (shown at checkout while paused).
+model Setting {
+  key       String   @id
+  value     String
+  updatedAt DateTime @updatedAt
+  updatedBy String?
+}
+
+/// Shop searches (Phase 8, module 1): the words typed and how many products matched – NEVER who searched.
+/// Shows the owner what customers look for and what they could not find.
+model SearchLog {
+  id          String   @id @default(cuid())
+  query       String   // lower case, max 60 characters
+  results     Int      // products found (after typo correction)
+  correctedTo String?  // set when the shop corrected a typo ("tomatos" → "tomatoes")
+  createdAt   DateTime @default(now())
+
+  @@index([createdAt])
+  @@index([query])
+}
+
+/// Loyalty points history (Phase 8, module 3). One line per change; `points` is + or −.
+/// EARN / RETURN / ADJUST(+) lines are "lots" with `remaining` and `expiresAt`; points are used oldest-expiring first.
+model LoyaltyTransaction {
+  id           String    @id @default(cuid())
+  userId       String
+  user         User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  type         String    // EARN | REDEEM | RETURN | EXPIRE | TAKE_BACK | ADJUST
+  points       Int       // + added, − used / expired / taken back
+  balanceAfter Int
+  remaining    Int       @default(0) // lots only: points of this line not used or expired yet
+  expiresAt    DateTime?
+  orderId      String?
+  groupId      String?
+  note         String    @default("")
+  createdAt    DateTime  @default(now())
+
+  @@index([userId, createdAt])
+  @@index([userId, expiresAt])
+}
+
+/// "Notify me when it's back in stock" (Phase 8, module 5). One per customer per product; notifiedAt is set when sent.
+model StockAlert {
+  id         String    @id @default(cuid())
+  userId     String
+  user       User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  productId  String
+  product    Product   @relation(fields: [productId], references: [id], onDelete: Cascade)
+  createdAt  DateTime  @default(now())
+  notifiedAt DateTime?
+
+  @@unique([userId, productId])
+  @@index([productId, notifiedAt])
+}
+
